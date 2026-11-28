@@ -1,0 +1,35 @@
+FROM python:3.12-slim-bookworm
+
+WORKDIR /app
+
+# Layer 1: System utilities
+RUN apt-get update && apt-get install -y \
+    curl openssl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Layer 2: Database and network libraries
+RUN apt-get update && apt-get install -y \
+    libpq5 libxml2 libxslt1.1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Layer 3: Python application framework
+RUN pip install --no-cache-dir fastapi uvicorn
+
+# Layer 4: Data processing dependencies
+RUN pip install --no-cache-dir pandas numpy
+
+# Layer 5: Database connectivity
+RUN pip install --no-cache-dir sqlalchemy psycopg2-binary
+
+# Layer 6: AWS integration
+RUN pip install --no-cache-dir boto3
+
+# Layer 7: Node.js ecosystem
+RUN apt-get update && apt-get install -y \
+    nodejs npm \
+    && rm -rf /var/lib/apt/lists/*
+
+# Layer 8: JavaScript dependencies
+RUN npm install express axios jsonwebtoken
+
+CMD ["python", "--version"]
