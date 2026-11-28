@@ -1,0 +1,50 @@
+name: Multi-Layer Container Security Scan
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-scan:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: |
+          docker build --pull --no-cache \
+            -t multilayer-vulnerable:v2 .
+
+      - name: Inspect Docker layers
+        run: |
+          docker history multilayer-vulnerable:v2
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@v0.3.1
+        with:
+          version: v0.75.0
+
+      - name: Scan container vulnerabilities
+        run: |
+          trivy image \
+            --scanners vuln \
+            --format table \
+            multilayer-vulnerable:v2
+
+      - name: Generate JSON vulnerability report
+        run: |
+          trivy image \
+            --scanners vuln \
+            --format json \
+            --output trivy-report.json \
+            multilayer-vulnerable:v2
+
+      - name: Upload scan report
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-vulnerability-report
+          path: trivy-report.json
