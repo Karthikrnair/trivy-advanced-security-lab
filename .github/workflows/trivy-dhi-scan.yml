@@ -1,0 +1,102 @@
+
+name: Docker Hardened Image Security Scan
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-scan:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Docker Hardened Images
+        uses: docker/login-action@v3
+        with:
+          registry: dhi.io
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+
+      - name: Pull DHI base image
+        run: docker pull dhi.io/python:3.12
+
+      - name: Build hardened multilayer container
+        run: |
+          docker build --pull --no-cache \
+            -f Dockerfile.dhi \
+            -t multilayer-dhi:v4 .
+
+      - name: Inspect image metadata
+        run: |
+          docker images multilayer-dhi:v4
+          docker history multilayer-dhi:v4
+          docker inspect multilayer-dhi:v4
+
+      - name: Verify Python runtime
+        run: |
+          docker run --rm multilayer-dhi:v4 \
+            python --version
+
+      - name: Verify Python dependencies
+        run: |
+          docker run --rm multilayer-dhi:v4 \
+            python -c "import fastapi, uvicorn, pandas, numpy, sqlalchemy, psycopg2, boto3; print('Python dependencies OK')"
+
+      - name: Verify Node.js runtime
+        run: |
+          docker run --rm multilayer-dhi:v4 \
+            node --version
+
+      - name: Verify Node.js dependencies
+        run: |
+          docker run --rm multilayer-dhi:v4 \
+            node -e "require('express'); require('axios'); require('jsonwebtoken'); console.log('Node.js dependencies OK');"
+
+      - name: Verify non-root execution
+        run: |
+          docker run --rm multilayer-dhi:v4 \
+            python -c "import os; print('UID:', os.getuid()); assert os.getuid() != 0"
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@v0.3.1
+        with:
+          version: v0.75.0
+
+      - name: Scan standalone DHI base image
+        run: |
+          trivy image \
+            --scanners vuln \
+            --exit-code 0 \
+            --format json \
+            --output trivy-dhi-base-report.json \
+            dhi.io/python:3.12
+
+      - name: Scan hardened application image
+        run: |
+          trivy image \
+            --scanners vuln \
+            --exit-code 0 \
+            --format table \
+            multilayer-dhi:v4
+
+      - name: Generate JSON report
+        run: |
+          trivy image \
+            --scanners vuln \
+            --exit-code 0 \
+            --format json \
+            --output trivy-dhi-report.json \
+            multilayer-dhi:v4
+
+      - name: Upload vulnerability reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-dhi-vulnerability-report
+          path: |
+            trivy-dhi-base-report.json
+            trivy-dhi-report.json
