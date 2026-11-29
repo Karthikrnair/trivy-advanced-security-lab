@@ -1,0 +1,60 @@
+name: Remediated Container Security Scan
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-scan:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build remediated Docker image
+        run: |
+          docker build --pull --no-cache \
+            -f Dockerfile.remediated \
+            -t multilayer-remediated:v3 .
+
+      - name: Inspect image layers
+        run: docker history multilayer-remediated:v3
+
+      - name: Verify application dependencies
+        run: |
+          docker run --rm multilayer-remediated:v3 \
+            python -c "import fastapi, uvicorn, pandas, numpy, sqlalchemy, psycopg2, boto3"
+
+          docker run --rm multilayer-remediated:v3 \
+            node -e "require('express'); require('axios'); require('jsonwebtoken');"
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@v0.3.1
+        with:
+          version: v0.75.0
+
+      - name: Scan remediated image
+        run: |
+          trivy image \
+            --scanners vuln \
+            --exit-code 0 \
+            --format table \
+            multilayer-remediated:v3
+
+      - name: Generate JSON report
+        run: |
+          trivy image \
+            --scanners vuln \
+            --exit-code 0 \
+            --format json \
+            --output trivy-remediated-report.json \
+            multilayer-remediated:v3
+
+      - name: Upload vulnerability report
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-remediated-vulnerability-report
+          path: trivy-remediated-report.json
