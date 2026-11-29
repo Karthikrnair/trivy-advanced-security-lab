@@ -1,0 +1,63 @@
+# ==========================================
+# Stage 1: Node.js dependency builder
+# ==========================================
+FROM node:24-trixie-slim AS node-builder
+
+WORKDIR /app
+
+RUN npm install --omit=dev --no-audit \
+    express axios jsonwebtoken \
+    && npm cache clean --force
+
+
+# ==========================================
+# Stage 2: Python runtime
+# ==========================================
+FROM python:3.12-slim-trixie
+
+WORKDIR /app
+
+# Apply OS security updates
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends \
+        curl \
+        openssl \
+        ca-certificates \
+        libpq5 \
+        libxml2 \
+        libxslt1.1 \
+        libstdc++6 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Upgrade pip
+RUN python -m pip install --no-cache-dir --upgrade pip
+
+# Python application framework
+RUN pip install --no-cache-dir fastapi uvicorn
+
+# Data processing
+RUN pip install --no-cache-dir pandas numpy
+
+# Database connectivity
+RUN pip install --no-cache-dir sqlalchemy psycopg2-binary
+
+# AWS integration
+RUN pip install --no-cache-dir boto3
+
+# Copy Node.js runtime without npm or build tools
+COPY --from=node-builder /usr/local/bin/node /usr/local/bin/node
+
+# Copy Node.js application dependencies
+COPY --from=node-builder /app/node_modules /app/node_modules
+
+# Validate runtime availability
+RUN python --version && node --version
+
+# Run as non-root
+RUN groupadd --system appgroup \
+    && useradd --system --gid appgroup appuser
+
+USER appuser
+
+CMD ["python", "--version"]
