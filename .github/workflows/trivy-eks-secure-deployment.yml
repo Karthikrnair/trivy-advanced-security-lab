@@ -1,0 +1,312 @@
+
+name: Secure Container Deployment to EKS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  AWS_ACCOUNT_ID: "012793737645"
+  ECR_REPOSITORY: trivy-approved-images
+  EKS_CLUSTER: sandbox-demo
+  K8S_NAMESPACE: trivy-lab
+  IMAGE_NAME: multilayer-dhi
+  IMAGE_TAG: ${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+
+  # JOB 1: BUILD, SMOKE TEST AND SECURITY SCAN
+
+  build-and-scan:
+    runs-on: ubuntu-latest
+
+    outputs:
+      critical_count: ${{ steps.security_gate.outputs.critical_count }}
+      environment: ${{ steps.security_gate.outputs.environment }}
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Docker Hardened Images
+        uses: docker/login-action@v3
+        with:
+          registry: dhi.io
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+
+      - name: Build DHI container image
+        run: |
+          docker build --pull --no-cache \
+            -f Dockerfile.dhi \
+            -t $IMAGE_NAME:$IMAGE_TAG .
+
+      - name: Inspect image layers
+        run: |
+          docker images $IMAGE_NAME:$IMAGE_TAG
+          docker history $IMAGE_NAME:$IMAGE_TAG
+
+      - name: Python smoke test
+        run: |
+          docker run --rm $IMAGE_NAME:$IMAGE_TAG \
+            python -c "import fastapi, uvicorn, pandas, numpy, sqlalchemy, psycopg2, boto3; print('Python dependencies OK')"
+
+      - name: Node.js smoke test
+        run: |
+          docker run --rm $IMAGE_NAME:$IMAGE_TAG \
+            node -e "require('express'); require('axios'); require('jsonwebtoken'); console.log('Node.js dependencies OK')"
+
+      - name: Verify non-root execution
+        run: |
+          docker run --rm $IMAGE_NAME:$IMAGE_TAG \
+            python -c "import os; print('UID:', os.getuid()); assert os.getuid() != 0"
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@v0.3.1
+        with:
+          version: v0.75.0
+
+      - name: Scan container image
+        run: |
+          trivy image \
+            --scanners vuln \
+            --exit-code 0 \
+            --format json \
+            --output trivy-report.json \
+            $IMAGE_NAME:$IMAGE_TAG
+
+      # SECURITY APPROVAL GATE
+
+      - name: Evaluate security gate
+        id: security_gate
+        run: |
+          set -euo pipefail
+
+          CRITICAL=$(jq -er '
+            if (.Results | type) != "array"
+               or (.Results | length) == 0
+            then error("Missing scan results")
+            else
+              [.Results[].Vulnerabilities[]?
+              | select(.Severity == "CRITICAL")]
+              | length
+            end
+          ' trivy-report.json)
+
+          HIGH=$(jq '
+            [.Results[].Vulnerabilities[]?
+            | select(.Severity == "HIGH")]
+            | length
+          ' trivy-report.json)
+
+          TOTAL=$(jq '
+            [.Results[].Vulnerabilities[]?]
+            | length
+          ' trivy-report.json)
+
+          echo "Total findings: $TOTAL"
+          echo "Critical findings: $CRITICAL"
+          echo "High findings: $HIGH"
+
+          echo "critical_count=$CRITICAL" >> "$GITHUB_OUTPUT"
+
+          echo "## Container Security Assessment" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Severity | Findings |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---:|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Critical | $CRITICAL |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| High | $HIGH |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Total | $TOTAL |" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$CRITICAL" -eq 0 ]; then
+
+            echo "environment=eks-auto-deploy" >> "$GITHUB_OUTPUT"
+            echo "Decision: Automatic deployment" >> "$GITHUB_STEP_SUMMARY"
+
+          else
+
+            echo "environment=eks-security-approval" >> "$GITHUB_OUTPUT"
+            echo "Decision: Manual security approval required" >> "$GITHUB_STEP_SUMMARY"
+
+          fi
+
+      - name: Save scanned container image
+        run: |
+          docker save $IMAGE_NAME:$IMAGE_TAG \
+            -o scanned-image.tar
+
+          sha256sum scanned-image.tar > scanned-image.sha256
+
+      - name: Upload scanned image and Trivy report
+        uses: actions/upload-artifact@v4
+        with:
+          name: scanned-container-${{ github.run_attempt }}
+          path: |
+            scanned-image.tar
+            scanned-image.sha256
+            trivy-report.json
+          retention-days: 7
+          if-no-files-found: error
+
+
+  # JOB 2: APPROVAL, ECR PUSH AND EKS DEPLOYMENT
+
+  deploy-to-eks:
+
+    needs: build-and-scan
+    runs-on: ubuntu-latest
+
+    environment:
+      name: ${{ needs.build-and-scan.outputs.environment }}
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+
+      - name: Download scanned container image
+        uses: actions/download-artifact@v4
+        with:
+          name: scanned-container-${{ github.run_attempt }}
+
+      - name: Verify image integrity
+        run: |
+          sha256sum -c scanned-image.sha256
+
+      - name: Load scanned container image
+        run: |
+          docker load -i scanned-image.tar
+
+      - name: Authenticate to AWS using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::012793737645:role/GitHubActionsEKSDeployRole
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify AWS identity
+        run: |
+          aws sts get-caller-identity
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Push approved image to ECR
+        id: ecr_push
+        run: |
+          set -euo pipefail
+
+          ECR_URI=$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$ECR_REPOSITORY
+
+          docker tag $IMAGE_NAME:$IMAGE_TAG \
+            $ECR_URI:$IMAGE_TAG
+
+          docker push $ECR_URI:$IMAGE_TAG
+
+          DIGEST=$(aws ecr describe-images \
+            --repository-name "$ECR_REPOSITORY" \
+            --image-ids imageTag="$IMAGE_TAG" \
+            --query 'imageDetails[0].imageDigest' \
+            --output text)
+
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+
+          echo "image=$ECR_URI@$DIGEST" >> "$GITHUB_OUTPUT"
+
+          echo "Approved image: $ECR_URI@$DIGEST"
+
+      - name: Configure EKS access
+        run: |
+          aws eks update-kubeconfig \
+            --name "$EKS_CLUSTER" \
+            --region "$AWS_REGION"
+
+      - name: Verify Kubernetes permissions
+        run: |
+          kubectl auth can-i create deployments \
+            -n "$K8S_NAMESPACE"
+
+          kubectl auth can-i patch deployments \
+            -n "$K8S_NAMESPACE"
+
+      - name: Deploy approved container to EKS
+        env:
+          APPROVED_IMAGE: ${{ steps.ecr_push.outputs.image }}
+        run: |
+          cat <<EOF | kubectl apply -f -
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: trivy-secure-app
+            namespace: $K8S_NAMESPACE
+          spec:
+            replicas: 1
+            selector:
+              matchLabels:
+                app: trivy-secure-app
+            template:
+              metadata:
+                labels:
+                  app: trivy-secure-app
+              spec:
+                automountServiceAccountToken: false
+                containers:
+                  - name: application
+                    image: $APPROVED_IMAGE
+                    command:
+                      - python
+                      - -m
+                      - http.server
+                      - "8080"
+                    ports:
+                      - containerPort: 8080
+                    securityContext:
+                      runAsNonRoot: true
+                      runAsUser: 65532
+                      allowPrivilegeEscalation: false
+                      readOnlyRootFilesystem: true
+                      capabilities:
+                        drop:
+                          - ALL
+                      seccompProfile:
+                        type: RuntimeDefault
+                    resources:
+                      requests:
+                        cpu: "100m"
+                        memory: "128Mi"
+                      limits:
+                        cpu: "250m"
+                        memory: "256Mi"
+                    readinessProbe:
+                      tcpSocket:
+                        port: 8080
+                      initialDelaySeconds: 3
+                      periodSeconds: 5
+                    livenessProbe:
+                      tcpSocket:
+                        port: 8080
+                      initialDelaySeconds: 10
+                      periodSeconds: 10
+          EOF
+
+      - name: Validate EKS deployment
+        run: |
+          kubectl rollout status deployment/trivy-secure-app \
+            -n "$K8S_NAMESPACE" \
+            --timeout=180s
+
+          kubectl get pods -n "$K8S_NAMESPACE" -o wide
+
+      - name: Deployment summary
+        env:
+          APPROVED_IMAGE: ${{ steps.ecr_push.outputs.image }}
+          CRITICAL_COUNT: ${{ needs.build-and-scan.outputs.critical_count }}
+        run: |
+          echo "## EKS Deployment Successful" >> "$GITHUB_STEP_SUMMARY"
+          echo "Critical findings: $CRITICAL_COUNT" >> "$GITHUB_STEP_SUMMARY"
+          echo "Image: $APPROVED_IMAGE" >> "$GITHUB_STEP_SUMMARY"
+          echo "Cluster: $EKS_CLUSTER" >> "$GITHUB_STEP_SUMMARY"
+          echo "Namespace: $K8S_NAMESPACE" >> "$GITHUB_STEP_SUMMARY"
