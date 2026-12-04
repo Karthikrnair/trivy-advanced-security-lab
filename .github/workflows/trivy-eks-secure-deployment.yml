@@ -18,7 +18,9 @@ env:
 
 jobs:
 
+  # ==========================================
   # JOB 1: BUILD, SMOKE TEST AND SECURITY SCAN
+  # ==========================================
 
   build-and-scan:
     runs-on: ubuntu-latest
@@ -79,7 +81,9 @@ jobs:
             --output trivy-report.json \
             $IMAGE_NAME:$IMAGE_TAG
 
+      # ==========================================
       # SECURITY APPROVAL GATE
+      # ==========================================
 
       - name: Evaluate security gate
         id: security_gate
@@ -152,7 +156,9 @@ jobs:
           if-no-files-found: error
 
 
+  # ==========================================
   # JOB 2: APPROVAL, ECR PUSH AND EKS DEPLOYMENT
+  # ==========================================
 
   deploy-to-eks:
 
@@ -181,11 +187,76 @@ jobs:
         run: |
           docker load -i scanned-image.tar
 
+      # ==========================================
+      # NEW: OIDC DEBUGGING
+      # ==========================================
+
+      - name: Debug selected GitHub environment
+        env:
+          SELECTED_ENVIRONMENT: ${{ needs.build-and-scan.outputs.environment }}
+          CRITICAL_COUNT: ${{ needs.build-and-scan.outputs.critical_count }}
+        run: |
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Branch: $GITHUB_REF"
+          echo "Selected environment: $SELECTED_ENVIRONMENT"
+          echo "Critical findings: $CRITICAL_COUNT"
+
+      - name: Debug OIDC token claims
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          import json
+          import base64
+          import urllib.request
+
+          url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+          token = os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+
+          separator = "&" if "?" in url else "?"
+
+          request = urllib.request.Request(
+              url + separator + "audience=sts.amazonaws.com",
+              headers={"Authorization": "Bearer " + token}
+          )
+
+          response = json.load(urllib.request.urlopen(request))
+
+          payload = response["value"].split(".")[1]
+          payload += "=" * (-len(payload) % 4)
+
+          claims = json.loads(
+              base64.urlsafe_b64decode(payload)
+          )
+
+          print("===== GITHUB OIDC CLAIMS =====")
+
+          for key in [
+              "sub",
+              "aud",
+              "iss",
+              "repository",
+              "repository_owner",
+              "environment",
+              "ref",
+              "job_workflow_ref"
+          ]:
+              print(f"{key}: {claims.get(key)}")
+
+          print("==============================")
+          PY
+
+      # ==========================================
+      # AWS AUTHENTICATION
+      # ==========================================
+
       - name: Authenticate to AWS using OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: arn:aws:iam::012793737645:role/GitHubActionsEKSDeployRole
           aws-region: ${{ env.AWS_REGION }}
+          audience: sts.amazonaws.com
+          role-session-name: GitHubActionsEKSDeploy
 
       - name: Verify AWS identity
         run: |
@@ -193,6 +264,10 @@ jobs:
 
       - name: Login to Amazon ECR
         uses: aws-actions/amazon-ecr-login@v2
+
+      # ==========================================
+      # PUSH APPROVED IMAGE TO ECR
+      # ==========================================
 
       - name: Push approved image to ECR
         id: ecr_push
@@ -218,6 +293,10 @@ jobs:
 
           echo "Approved image: $ECR_URI@$DIGEST"
 
+      # ==========================================
+      # EKS AUTHENTICATION AND AUTHORIZATION
+      # ==========================================
+
       - name: Configure EKS access
         run: |
           aws eks update-kubeconfig \
@@ -231,6 +310,10 @@ jobs:
 
           kubectl auth can-i patch deployments \
             -n "$K8S_NAMESPACE"
+
+      # ==========================================
+      # DEPLOY APPROVED CONTAINER
+      # ==========================================
 
       - name: Deploy approved container to EKS
         env:
