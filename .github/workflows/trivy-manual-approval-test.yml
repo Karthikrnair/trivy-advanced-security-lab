@@ -1,0 +1,156 @@
+name: Trivy Manual Security Approval Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  AWS_ACCOUNT_ID: "012793737645"
+  ECR_REPOSITORY: trivy-approved-images
+  EKS_CLUSTER: sandbox-demo
+  K8S_NAMESPACE: trivy-approval-test
+  IMAGE_NAME: multilayer-approval-test
+  IMAGE_TAG: approval-${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+
+  build-and-scan:
+
+    runs-on: ubuntu-latest
+
+    outputs:
+      critical_count: ${{ steps.security_gate.outputs.critical_count }}
+      environment: ${{ steps.security_gate.outputs.environment }}
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build test container
+        run: |
+          docker build --pull --no-cache \
+            -f Dockerfile.approval-test \
+            -t $IMAGE_NAME:$IMAGE_TAG .
+
+      - name: Inspect container image
+        run: |
+          docker images $IMAGE_NAME:$IMAGE_TAG
+          docker history $IMAGE_NAME:$IMAGE_TAG
+
+      - name: Python smoke test
+        run: |
+          docker run --rm $IMAGE_NAME:$IMAGE_TAG \
+            python -c "import fastapi, uvicorn, pandas, numpy, sqlalchemy, psycopg2, boto3; print('Python dependencies OK')"
+
+      - name: Node.js smoke test
+        run: |
+          docker run --rm $IMAGE_NAME:$IMAGE_TAG \
+            node -e "require('express'); require('axios'); require('jsonwebtoken'); console.log('Node dependencies OK')"
+
+      - name: Verify non-root execution
+        run: |
+          docker run --rm $IMAGE_NAME:$IMAGE_TAG \
+            python -c "import os; print('UID:', os.getuid()); assert os.getuid() != 0"
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@v0.3.1
+        with:
+          version: v0.75.0
+
+      - name: Scan container image
+        run: |
+          trivy image \
+            --scanners vuln \
+            --exit-code 0 \
+            --format json \
+            --output trivy-report.json \
+            $IMAGE_NAME:$IMAGE_TAG
+
+      - name: Evaluate security gate
+        id: security_gate
+        run: |
+          set -euo pipefail
+
+          CRITICAL=$(jq -er '
+            if (.Results | type) != "array" or
+               (.Results | length) == 0
+            then error("Missing scan results")
+            else
+              [.Results[].Vulnerabilities[]? |
+              select(.Severity == "CRITICAL")] | length
+            end
+          ' trivy-report.json)
+
+          HIGH=$(jq '
+            [.Results[].Vulnerabilities[]? |
+            select(.Severity == "HIGH")] | length
+          ' trivy-report.json)
+
+          TOTAL=$(jq '
+            [.Results[].Vulnerabilities[]?] | length
+          ' trivy-report.json)
+
+          echo "critical_count=$CRITICAL" >> "$GITHUB_OUTPUT"
+
+          echo "## Trivy Security Assessment" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Severity | Count |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---:|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Critical | $CRITICAL |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| High | $HIGH |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Total | $TOTAL |" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$CRITICAL" -eq 0 ]; then
+            echo "environment=eks-auto-deploy" >> "$GITHUB_OUTPUT"
+            echo "Automatic approval selected"
+          else
+            echo "environment=eks-security-approval" >> "$GITHUB_OUTPUT"
+            echo "Manual security approval required"
+          fi
+
+      - name: Save scanned container image
+        run: |
+          docker save $IMAGE_NAME:$IMAGE_TAG \
+            -o scanned-image.tar
+
+          sha256sum scanned-image.tar \
+            > scanned-image.sha256
+
+      - name: Upload scanned image and report
+        uses: actions/upload-artifact@v4
+        with:
+          name: approval-test-${{ github.run_attempt }}
+          path: |
+            scanned-image.tar
+            scanned-image.sha256
+            trivy-report.json
+          retention-days: 7
+          if-no-files-found: error
+
+
+  security-approval:
+
+    needs: build-and-scan
+
+    runs-on: ubuntu-latest
+
+    environment:
+      name: ${{ needs.build-and-scan.outputs.environment }}
+
+    permissions:
+      contents: read
+
+    steps:
+
+      - name: Confirm security approval
+        run: |
+          echo "Security gate completed"
+          echo "Critical findings: ${{ needs.build-and-scan.outputs.critical_count }}"
+          echo "Environment: ${{ needs.build-and-scan.outputs.environment }}"
+
+          echo "## Security Approval Completed" >> "$GITHUB_STEP_SUMMARY"
+          echo "Approval gate successfully passed." >> "$GITHUB_STEP_SUMMARY"
+          echo "AWS deployment intentionally disabled for initial approval testing." >> "$GITHUB_STEP_SUMMARY"
