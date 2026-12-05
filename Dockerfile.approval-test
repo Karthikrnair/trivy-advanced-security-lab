@@ -1,0 +1,41 @@
+FROM python:3.12-slim-bookworm
+
+WORKDIR /app
+
+# Layer 1: OS utilities
+RUN apt-get update && apt-get install -y \
+    curl openssl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Layer 2: Database and XML libraries
+RUN apt-get update && apt-get install -y \
+    libpq5 libxml2 libxslt1.1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Layer 3: Python dependencies
+RUN pip install --no-cache-dir fastapi uvicorn
+
+RUN pip install --no-cache-dir pandas numpy
+
+RUN pip install --no-cache-dir sqlalchemy psycopg2-binary
+
+RUN pip install --no-cache-dir boto3
+
+# Layer 4: Node.js and npm
+RUN apt-get update && apt-get install -y \
+    nodejs npm \
+    && rm -rf /var/lib/apt/lists/*
+
+# Layer 5: JavaScript dependencies
+RUN npm install express axios jsonwebtoken
+
+# Layer 6: Non-root execution
+RUN groupadd --gid 65532 appgroup \
+    && useradd --uid 65532 --gid 65532 \
+    --no-create-home appuser
+
+USER 65532:65532
+
+EXPOSE 8080
+
+CMD ["python", "-m", "http.server", "8080"]
