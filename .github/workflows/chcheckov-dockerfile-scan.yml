@@ -1,0 +1,65 @@
+name: Checkov Dockerfile Security Scan
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checkov-dockerfile-scan:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Checkov
+        run: |
+          pip install checkov
+          checkov --version
+
+      - name: List Dockerfile security policies
+        run: |
+          checkov --list --framework dockerfile
+
+      - name: Scan baseline Dockerfile
+        run: |
+          checkov \
+            -f Dockerfile.approval-test \
+            --framework dockerfile \
+            --soft-fail
+
+      - name: Scan DHI Dockerfile
+        run: |
+          checkov \
+            -f Dockerfile.dhi \
+            --framework dockerfile \
+            --soft-fail
+
+      - name: Generate JSON reports
+        run: |
+          mkdir -p checkov-reports
+
+          checkov \
+            -f Dockerfile.approval-test \
+            --framework dockerfile \
+            --soft-fail \
+            -o json > checkov-reports/baseline.json
+
+          checkov \
+            -f Dockerfile.dhi \
+            --framework dockerfile \
+            --soft-fail \
+            -o json > checkov-reports/dhi.json
+
+      - name: Upload Checkov reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkov-dockerfile-reports
+          path: checkov-reports/
